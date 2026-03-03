@@ -1,0 +1,600 @@
+import React, { useEffect, useMemo, useState } from "react";
+
+/**
+ * Retail Design Inspiration Finder — single-file React app
+ * 
+ * What it does
+ * - Loads your Master Database from a Google Sheet as CSV (published-to-web URL)
+ * - Renders a fast filter/search UI (multi-select facets + text search)
+ * - Shows matching stores as cards, linking to Source Link + Drive folder
+ * 
+ * How to use
+ * 1) Publish your Google Sheet to the web as CSV:
+ *    File → Share → Publish to web → Sheet: "Master Database" → Format: CSV.
+ *    Copy the published CSV link.
+ * 2) Paste it into SHEET_CSV_URL below.
+ * 3) (Recommended) Add these extra columns to your sheet:
+ *    - Thumb_URL (a representative image url)
+ *    - Materials_Tags (comma-separated: Glass, Steel, Wood, …)
+ *    - Lighting_Tags (comma-separated: Natural Light, Track Lighting, …)
+ *    - Color_Tags (comma-separated or just "multi")
+ *    If you don’t add them, the app falls back to parsing Primary Materials / Lighting Type.
+ *
+ * Drive thumbnails tip:
+ * - If you store a Drive file ID in the sheet, you can use:
+ *   https://drive.google.com/uc?export=view&id=FILE_ID
+ */
+
+// TODO: paste your published CSV URL here
+const SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRrBWcEJ5LDE5BNk15aFrFNA4zLz98HazHYsXMGEoeg2L14FkuldPR-Vl8qCCV9bPNSl7JPWRFDsh1G/pub?gid=1652473614&single=true&output=csv";
+
+// --- small CSV parser (no deps) ---
+function parseCSV(csvText) {
+  // Handles quotes minimally; good enough for typical Sheets exports.
+  const rows = [];
+  let row = [];
+  let cur = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < csvText.length; i++) {
+    const ch = csvText[i];
+    const next = csvText[i + 1];
+
+    if (ch === '"') {
+      if (inQuotes && next === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+      continue;
+    }
+
+    if (!inQuotes && ch === ",") {
+      row.push(cur);
+      cur = "";
+      continue;
+    }
+
+    if (!inQuotes && (ch === "\n" || ch === "\r")) {
+      // handle CRLF
+      if (ch === "\r" && next === "\n") i++;
+      row.push(cur);
+      rows.push(row);
+      row = [];
+      cur = "";
+      continue;
+    }
+
+    cur += ch;
+  }
+
+  // last cell
+  if (cur.length || row.length) {
+    row.push(cur);
+    rows.push(row);
+  }
+
+  const header = rows[0]?.map((h) => h.trim()) ?? [];
+  const dataRows = rows.slice(1).filter((r) => r.some((c) => String(c ?? "").trim() !== ""));
+
+  const records = dataRows.map((r) => {
+    const obj = {};
+    for (let i = 0; i < header.length; i++) {
+      obj[header[i]] = (r[i] ?? "").trim();
+    }
+    return obj;
+  });
+
+  return records;
+}
+
+function norm(s) {
+  return String(s ?? "")
+    .toLowerCase()
+    .trim();
+}
+
+function splitTags(value) {
+  if (!value) return [];
+  return String(value)
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+function uniq(arr) {
+  return Array.from(new Set(arr));
+}
+
+function chip(label, selected) {
+  return `inline-flex items-center rounded-full border px-3 py-1 text-sm ${
+    selected ? "bg-black text-white" : "bg-white text-black"
+  }`;
+}
+
+function safeUrl(u) {
+  try {
+    const url = new URL(u);
+    return url.toString();
+  } catch {
+    return "";
+  }
+}
+
+export default function App() {
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [stores, setStores] = useState([]);
+
+  // query
+  const [q, setQ] = useState("");
+
+  // facet state
+  const [sector, setSector] = useState([]); // multi
+  const [storeType, setStoreType] = useState([]); // multi
+  const [designFocus, setDesignFocus] = useState([]); // multi
+  const [lighting, setLighting] = useState([]); // multi
+  const [materials, setMaterials] = useState([]); // multi
+  const [techUsed, setTechUsed] = useState("any"); // any/yes/no
+  const [sust, setSust] = useState("any"); // any/yes/no
+
+  useEffect(() => {
+    let cancelled = false;
+    async function run() {
+      try {
+        setLoading(true);
+        setError("");
+        if (!SHEET_CSV_URL || SHEET_CSV_URL.includes("PASTE_")) {
+          throw new Error("Set SHEET_CSV_URL to your published Google Sheets CSV link.");
+        }
+
+        const res = await fetch(SHEET_CSV_URL);
+        if (!res.ok) throw new Error(`Failed to load CSV: ${res.status}`);
+        const text = await res.text();
+        const records = parseCSV(text);
+
+        // Normalize to expected field names (matches your sheet)
+        const mapped = records
+          .map((r, idx) => {
+            // Your sheet headers (as shown in your export)
+            const entryTitle = r["Entry Title"] || r["Entry Title "] || r["Entry Title"] || "";
+            const drive = r["Drive link"] || r["Drive Link"] || r["Drive"] || "";
+            const source = r["Source Link"] || r["Source link"] || r["Source"] || "";
+
+            const brand = r["Brand"] || "";
+            const city = r["City"] || "";
+            const country = r["Country"] || "";
+            const year = r["Year"] || "";
+            const subject = r["Subject"] || "";
+
+            const st = r["Store Type"] || r["Store_Type"] || "";
+            const rs = r["Retail Sector"] || r["Retail_Sector"] || "";
+            const df = r["Design Focus"] || r["Design_Focus"] || "";
+
+            const objDesc = r["Objective Description"] || r["Objective_Description"] || "";
+            const problem = r["Problem Solved"] || r["Problem_Solved"] || "";
+            const interaction = r["Primary Interaction"] || r["Primary_Interaction"] || "";
+            const primaryMaterials = r["Primary Materials"] || r["Primary_Materials"] || "";
+
+            const dominantColor = r["Dominant Color"] || r["Dominant_Color"] || "";
+            const lightingType = r["Lighting Type"] || r["Lighting_Type"] || "";
+            const tech = r["Tech Used (Yes/No)"] || r["Tech_Used"] || "";
+            const sustainability = r["Sustainability Mentioned (Yes/No)"] || r["Sustainability_Mentioned"] || "";
+            const sqft = r["Square Footage"] || r["Square_Footage"] || "";
+            const architect = r["Architect / Design Firm"] || r["Architect"] || "";
+            const notes = r["Notes"] || "";
+
+            // optional enhancement columns
+            const thumb = r["Thumb_URL"] || r["Thumbnail"] || "";
+            const materialsTags = splitTags(r["Materials_Tags"]) ;
+            const lightingTags = splitTags(r["Lighting_Tags"]) ;
+
+            // fallbacks (parse basic tags from existing fields)
+            const parsedMaterials = splitTags(primaryMaterials)
+              .map((t) => t.replace(/\s+/g, " "));
+
+            // Lighting: your sheet has one value; allow extra tags
+            const parsedLighting = uniq([
+              ...splitTags(lightingType),
+              ...lightingTags,
+              ...(lightingType ? [lightingType] : []),
+            ]).filter(Boolean);
+
+            const materialSet = uniq([...(materialsTags.length ? materialsTags : parsedMaterials)]);
+
+            return {
+              id: String(idx + 2),
+              entryTitle,
+              brand,
+              city,
+              country,
+              year,
+              subject,
+              storeType: st,
+              retailSector: rs,
+              designFocus: df,
+              objectiveDescription: objDesc,
+              problemSolved: problem,
+              primaryInteraction: interaction,
+              primaryMaterials,
+              materialsTags: materialSet,
+              dominantColor,
+              lightingType,
+              lightingTags: parsedLighting,
+              techUsed: norm(tech).startsWith("y") ? "Yes" : norm(tech).startsWith("n") ? "No" : tech,
+              sustainabilityMentioned: norm(sustainability).startsWith("y") ? "Yes" : norm(sustainability).startsWith("n") ? "No" : sustainability,
+              squareFootage: sqft,
+              architect,
+              notes,
+              driveLink: safeUrl(drive),
+              sourceLink: safeUrl(source),
+              thumbUrl: safeUrl(thumb),
+            };
+          })
+          // only keep rows that actually have a source link
+          .filter((r) => r.sourceLink);
+
+        if (!cancelled) setStores(mapped);
+      } catch (e) {
+        if (!cancelled) setError(e.message || String(e));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const facets = useMemo(() => {
+    const sectors = uniq(stores.map((s) => s.retailSector).filter(Boolean)).sort();
+    const storeTypes = uniq(stores.map((s) => s.storeType).filter(Boolean)).sort();
+    const focuses = uniq(stores.map((s) => s.designFocus).filter(Boolean)).sort();
+    const lightings = uniq(stores.flatMap((s) => s.lightingTags).filter(Boolean)).sort();
+    const mats = uniq(stores.flatMap((s) => s.materialsTags).filter(Boolean)).sort();
+    return { sectors, storeTypes, focuses, lightings, mats };
+  }, [stores]);
+
+  const filtered = useMemo(() => {
+    const qq = norm(q);
+
+    return stores.filter((s) => {
+      // search across key fields
+      const hay = norm(
+        [
+          s.entryTitle,
+          s.brand,
+          s.city,
+          s.country,
+          s.year,
+          s.subject,
+          s.storeType,
+          s.retailSector,
+          s.designFocus,
+          s.objectiveDescription,
+          s.problemSolved,
+          s.primaryInteraction,
+          s.primaryMaterials,
+          s.dominantColor,
+          s.lightingType,
+          s.architect,
+          s.notes,
+        ].join(" | ")
+      );
+      if (qq && !hay.includes(qq)) return false;
+
+      if (sector.length && !sector.includes(s.retailSector)) return false;
+      if (storeType.length && !storeType.includes(s.storeType)) return false;
+      if (designFocus.length && !designFocus.includes(s.designFocus)) return false;
+
+      if (lighting.length) {
+        const lt = s.lightingTags.map(norm);
+        const want = lighting.map(norm);
+        // require ALL selected lighting tags
+        for (const w of want) {
+          if (!lt.some((x) => x === w)) return false;
+        }
+      }
+
+      if (materials.length) {
+        const mt = s.materialsTags.map(norm);
+        const want = materials.map(norm);
+        // require ALL selected materials
+        for (const w of want) {
+          if (!mt.some((x) => x === w)) return false;
+        }
+      }
+
+      if (techUsed !== "any") {
+        if (techUsed === "yes" && s.techUsed !== "Yes") return false;
+        if (techUsed === "no" && s.techUsed !== "No") return false;
+      }
+
+      if (sust !== "any") {
+        if (sust === "yes" && s.sustainabilityMentioned !== "Yes") return false;
+        if (sust === "no" && s.sustainabilityMentioned !== "No") return false;
+      }
+
+      return true;
+    });
+  }, [stores, q, sector, storeType, designFocus, lighting, materials, techUsed, sust]);
+
+  function toggle(setter, current, value) {
+    setter((prev) => (prev.includes(value) ? prev.filter((v) => v !== value) : [...prev, value]));
+  }
+
+  function reset() {
+    setQ("");
+    setSector([]);
+    setStoreType([]);
+    setDesignFocus([]);
+    setLighting([]);
+    setMaterials([]);
+    setTechUsed("any");
+    setSust("any");
+  }
+
+  const quickExample = () => {
+    // Your example: natural light + glass + steel
+    setLighting(["Natural Light"]);
+    setMaterials(["Glass", "Steel"]);
+  };
+
+  return (
+    <div className="min-h-screen bg-zinc-50 text-zinc-950">
+      <div className="mx-auto max-w-7xl px-6 py-10">
+        <header className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+          <div>
+            <h1 className="text-3xl font-semibold tracking-tight">Retail Design Inspiration Finder</h1>
+            <p className="mt-2 max-w-2xl text-sm text-zinc-600">
+              Filter your retail design database by materials, lighting, sector, and more. Built for fast pattern recognition.
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <button
+              onClick={quickExample}
+              className="rounded-xl border bg-white px-4 py-2 text-sm shadow-sm hover:bg-zinc-100"
+            >
+              Quick: Natural Light + Glass + Steel
+            </button>
+            <button
+              onClick={reset}
+              className="rounded-xl border bg-white px-4 py-2 text-sm shadow-sm hover:bg-zinc-100"
+            >
+              Reset
+            </button>
+          </div>
+        </header>
+
+        <div className="mt-8 grid gap-6 md:grid-cols-12">
+          {/* Filters */}
+          <aside className="md:col-span-4 lg:col-span-3">
+            <div className="rounded-2xl border bg-white p-4 shadow-sm">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-semibold">Filters</h2>
+                <span className="text-xs text-zinc-500">{filtered.length} results</span>
+              </div>
+
+              <div className="mt-4">
+                <label className="text-xs font-medium text-zinc-700">Search</label>
+                <input
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  placeholder="Try: terrazzo, Tokyo, pop-up, glass, natural light…"
+                  className="mt-2 w-full rounded-xl border px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-zinc-300"
+                />
+              </div>
+
+              <div className="mt-5">
+                <label className="text-xs font-medium text-zinc-700">Tech used</label>
+                <div className="mt-2 flex gap-2">
+                  {[
+                    ["any", "Any"],
+                    ["yes", "Yes"],
+                    ["no", "No"],
+                  ].map(([val, label]) => (
+                    <button
+                      key={val}
+                      onClick={() => setTechUsed(val)}
+                      className={chip(label, techUsed === val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="mt-5">
+                <label className="text-xs font-medium text-zinc-700">Sustainability mentioned</label>
+                <div className="mt-2 flex gap-2">
+                  {[
+                    ["any", "Any"],
+                    ["yes", "Yes"],
+                    ["no", "No"],
+                  ].map(([val, label]) => (
+                    <button
+                      key={val}
+                      onClick={() => setSust(val)}
+                      className={chip(label, sust === val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <Facet
+                title="Retail sector"
+                options={facets.sectors}
+                selected={sector}
+                onToggle={(v) => toggle(setSector, sector, v)}
+              />
+              <Facet
+                title="Store type"
+                options={facets.storeTypes}
+                selected={storeType}
+                onToggle={(v) => toggle(setStoreType, storeType, v)}
+              />
+              <Facet
+                title="Design focus"
+                options={facets.focuses}
+                selected={designFocus}
+                onToggle={(v) => toggle(setDesignFocus, designFocus, v)}
+              />
+              <Facet
+                title="Lighting tags"
+                options={facets.lightings}
+                selected={lighting}
+                onToggle={(v) => toggle(setLighting, lighting, v)}
+              />
+              <Facet
+                title="Materials tags"
+                options={facets.mats}
+                selected={materials}
+                onToggle={(v) => toggle(setMaterials, materials, v)}
+              />
+
+              <div className="mt-6 rounded-xl bg-zinc-50 p-3 text-xs text-zinc-600">
+                <p className="font-medium text-zinc-800">Pro tip</p>
+                <p className="mt-1">
+                  Add <span className="font-mono">Materials_Tags</span> and <span className="font-mono">Lighting_Tags</span> columns in Sheets for the best filtering.
+                </p>
+              </div>
+            </div>
+          </aside>
+
+          {/* Results */}
+          <main className="md:col-span-8 lg:col-span-9">
+            {loading ? (
+              <div className="rounded-2xl border bg-white p-8 shadow-sm">Loading your database…</div>
+            ) : error ? (
+              <div className="rounded-2xl border bg-white p-6 shadow-sm">
+                <p className="text-sm font-semibold text-red-600">Couldn’t load the database</p>
+                <p className="mt-2 text-sm text-zinc-700">{error}</p>
+                <div className="mt-4 text-sm text-zinc-700">
+                  <p className="font-medium">Checklist</p>
+                  <ul className="mt-2 list-disc pl-5">
+                    <li>Publish the sheet to web as CSV and paste the link into <span className="font-mono">SHEET_CSV_URL</span>.</li>
+                    <li>Make sure your CSV is publicly accessible.</li>
+                    <li>Ensure your sheet headers match the Master Database columns.</li>
+                  </ul>
+                </div>
+              </div>
+            ) : filtered.length === 0 ? (
+              <div className="rounded-2xl border bg-white p-8 shadow-sm">No results. Try removing a filter.</div>
+            ) : (
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {filtered.map((s) => (
+                  <StoreCard key={s.id} s={s} />
+                ))}
+              </div>
+            )}
+          </main>
+        </div>
+
+        <footer className="mt-10 text-xs text-zinc-500">
+          Built on top of your Google Sheet. Host this on Vercel/Netlify. For private data, switch to a server-side proxy.
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function Facet({ title, options, selected, onToggle }) {
+  const [open, setOpen] = useState(true);
+  if (!options.length) return null;
+  return (
+    <div className="mt-5">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between text-left"
+      >
+        <span className="text-xs font-medium text-zinc-700">{title}</span>
+        <span className="text-xs text-zinc-500">{open ? "–" : "+"}</span>
+      </button>
+      {open ? (
+        <div className="mt-2 flex flex-wrap gap-2">
+          {options.map((opt) => {
+            const isSel = selected.includes(opt);
+            return (
+              <button key={opt} onClick={() => onToggle(opt)} className={chip(opt, isSel)}>
+                {opt}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function StoreCard({ s }) {
+  const title = s.entryTitle || `${s.brand || "Unknown"} — ${[s.city, s.country].filter(Boolean).join(", ")}`;
+
+  return (
+    <div className="overflow-hidden rounded-2xl border bg-white shadow-sm">
+      <div className="aspect-[4/3] w-full bg-zinc-100">
+        {s.thumbUrl ? (
+          <img src={s.thumbUrl} alt={title} className="h-full w-full object-cover" loading="lazy" />
+        ) : (
+          <div className="flex h-full items-center justify-center text-xs text-zinc-500">No thumbnail</div>
+        )}
+      </div>
+      <div className="p-4">
+        <div className="flex items-start justify-between gap-3">
+          <h3 className="text-sm font-semibold leading-snug line-clamp-2">{title}</h3>
+          {s.year ? <span className="shrink-0 rounded-full bg-zinc-100 px-2 py-1 text-xs">{s.year}</span> : null}
+        </div>
+
+        <p className="mt-2 text-xs text-zinc-600">
+          {[s.brand, [s.city, s.country].filter(Boolean).join(", ")].filter(Boolean).join(" • ")}
+        </p>
+
+        <div className="mt-3 flex flex-wrap gap-2">
+          {s.lightingType ? <Tag label={s.lightingType} /> : null}
+          {s.designFocus ? <Tag label={s.designFocus} /> : null}
+          {s.retailSector ? <Tag label={s.retailSector} /> : null}
+        </div>
+
+        <p className="mt-3 line-clamp-3 text-xs text-zinc-700">{s.objectiveDescription || s.notes || ""}</p>
+
+        <div className="mt-4 flex gap-2">
+          {s.sourceLink ? (
+            <a
+              href={s.sourceLink}
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-xl border bg-white px-3 py-2 text-xs shadow-sm hover:bg-zinc-100"
+            >
+              Source
+            </a>
+          ) : null}
+          {s.driveLink ? (
+            <a
+              href={s.driveLink}
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-xl border bg-white px-3 py-2 text-xs shadow-sm hover:bg-zinc-100"
+            >
+              Drive images
+            </a>
+          ) : null}
+        </div>
+
+        <div className="mt-4 border-t pt-3">
+          <div className="flex flex-wrap gap-2 text-[11px] text-zinc-600">
+            {s.materialsTags?.slice(0, 5).map((m) => (
+              <span key={m} className="rounded-full bg-zinc-50 px-2 py-1">{m}</span>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Tag({ label }) {
+  return <span className="rounded-full bg-zinc-100 px-2 py-1 text-[11px]">{label}</span>;
+}
